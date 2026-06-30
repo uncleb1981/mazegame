@@ -105,8 +105,8 @@ const ROWS = 19;
 const DPAD_H = 56 * 3 + 6 * 2 + 12 + 20; // grid height + gaps + padding
 
 let CELL, OFFSET_X;
-let maze, player, monster, monster2, won, dead;
-let moveCount = 0, monsterMoveCredit = 0;
+let maze, player, monster, monster2, ghost, won, dead;
+let moveCount = 0, monsterMoveCredit = 0, monster2Credit = 0;
 let touchStart = null;
 
 // BFS through maze walls to find shortest path from (sr,sc) to (tr,tc)
@@ -179,16 +179,29 @@ function generateMaze() {
 
   carve(0, 0);
 
-  // knock out ~25% of remaining interior walls to create open loops
+  // carve 6-8 open rooms of random size (3-4 wide, 2-4 tall)
+  const numRooms = 6 + Math.floor(Math.random() * 3);
+  for (let i = 0; i < numRooms; i++) {
+    const rh = 2 + Math.floor(Math.random() * 3); // height 2-4
+    const rw = 3 + Math.floor(Math.random() * 2); // width 3-4
+    const sr = 1 + Math.floor(Math.random() * (ROWS - rh - 2));
+    const sc = 1 + Math.floor(Math.random() * (COLS - rw - 2));
+    for (let r = sr; r < sr + rh; r++) {
+      for (let c = sc; c < sc + rw; c++) {
+        if (c + 1 < sc + rw) { cells[r][c] &= ~0b0010; cells[r][c+1] &= ~0b1000; }
+        if (r + 1 < sr + rh) { cells[r][c] &= ~0b0100; cells[r+1][c] &= ~0b0001; }
+      }
+    }
+  }
+
+  // knock out ~30% of remaining interior walls for open corridors
   for (let r = 0; r < ROWS; r++) {
     for (let c = 0; c < COLS; c++) {
-      if (Math.random() < 0.25) {
-        // try to remove a random wall
-        const wallDirs = [[0, 1, 3], [1, 0, 0]]; // E or S (avoid double-counting)
-        const [dr, dc, nbit] = wallDirs[Math.floor(Math.random() * 2)];
+      if (Math.random() < 0.30) {
+        const wallDirs = [[0, 1, 1, 3], [1, 0, 2, 0]];
+        const [dr, dc, bit, nbit] = wallDirs[Math.floor(Math.random() * 2)];
         const nr = r + dr, nc = c + dc;
         if (nr < ROWS && nc < COLS) {
-          const bit = dr === 0 ? 1 : 2;
           cells[r][c] &= ~(1 << bit);
           cells[nr][nc] &= ~(1 << nbit);
         }
@@ -236,8 +249,10 @@ function initGame() {
   maze = generateMaze();
   exit = pickExit(maze);
   player = { r: 0, c: 0 };
-  monster = { r: 0, c: 0 };           // starts behind player
-  monster2 = { r: ROWS-1, c: COLS-1 }; // starts opposite corner
+  monster = { r: 0, c: 0 };
+  monster2 = { r: ROWS-1, c: COLS-1 };
+  ghost = { r: Math.floor(ROWS/2), c: Math.floor(COLS/2) };
+  monster2Credit = 0;
   won = false;
   dead = false;
   moveCount = 0;
@@ -252,13 +267,53 @@ function isVisible(r, c) {
 }
 
 function stepMonster() {
-  const path = bfsPath(monster.r, monster.c, player.r, player.c);
-  if (path.length > 0) monster = { r: path[0][0], c: path[0][1] };
+  // BFS from player to get distance map, then pick border-preferring step
+  const dist = Array.from({ length: ROWS }, () => new Array(COLS).fill(-1));
+  const queue = [[player.r, player.c]];
+  dist[player.r][player.c] = 0;
+  const dirs = [[-1,0,0],[0,1,1],[1,0,2],[0,-1,3]];
+  while (queue.length) {
+    const [r, c] = queue.shift();
+    for (const [dr, dc, bit] of dirs) {
+      const nr = r + dr, nc = c + dc;
+      if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS) continue;
+      if (maze[r][c] & (1 << bit)) continue;
+      if (dist[nr][nc] !== -1) continue;
+      dist[nr][nc] = dist[r][c] + 1;
+      queue.push([nr, nc]);
+    }
+  }
+  // Pick adjacent open cell that gets closer; prefer border cells
+  let best = null, bestDist = Infinity, bestBorder = false;
+  for (const [dr, dc, bit] of dirs) {
+    const nr = monster.r + dr, nc = monster.c + dc;
+    if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS) continue;
+    if (maze[monster.r][monster.c] & (1 << bit)) continue;
+    const d = dist[nr][nc];
+    if (d === -1) continue;
+    const onBorder = nr === 0 || nr === ROWS-1 || nc === 0 || nc === COLS-1;
+    // prefer: smaller dist; tie-break: border over interior
+    if (d < bestDist || (d === bestDist && onBorder && !bestBorder)) {
+      best = [nr, nc]; bestDist = d; bestBorder = onBorder;
+    }
+  }
+  if (best) monster = { r: best[0], c: best[1] };
 }
 
 function stepMonster2() {
+  monster2Credit++;
+  if (monster2Credit < 2) return;
+  monster2Credit = 0;
   const path = bfsPath(monster2.r, monster2.c, player.r, player.c);
   if (path.length > 0) monster2 = { r: path[0][0], c: path[0][1] };
+}
+
+function stepGhost() {
+  const dirs = [[-1,0,0],[0,1,1],[1,0,2],[0,-1,3]];
+  const open = dirs.filter(([,, bit]) => !(maze[ghost.r][ghost.c] & (1 << bit)))
+    .map(([dr, dc]) => ({ r: ghost.r + dr, c: ghost.c + dc }))
+    .filter(({ r, c }) => r >= 0 && r < ROWS && c >= 0 && c < COLS);
+  if (open.length) ghost = open[Math.floor(Math.random() * open.length)];
 }
 
 function caughtByAny() {
@@ -282,11 +337,11 @@ function move(dr, dc) {
   player = { r: nr, c: nc };
   moveCount++;
 
-  // monsters appear at move 3, chase 1:1 from move 7 onward (4-move head start)
   if (moveCount >= 7) {
     stepMonster();
     stepMonster2();
   }
+  if (moveCount >= 3) stepGhost();
 
   if (caughtByAny()) {
     dead = true;
@@ -365,7 +420,7 @@ function draw() {
       if (isExit) drawExitArrow(x, y, r, c);
 
       // walls
-      ctx.strokeStyle = '#3a3a50';
+      ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = WALL;
       ctx.lineCap = 'square';
       const cell = maze[r][c];
@@ -379,17 +434,37 @@ function draw() {
     }
   }
 
+  // ghost — harmless, always visible, semi-transparent white
+  if (moveCount >= 3) {
+    const gx = OFFSET_X + ghost.c * CELL + CELL / 2;
+    const gy = ghost.r * CELL + CELL / 2;
+    ctx.save();
+    ctx.globalAlpha = 0.45;
+    ctx.shadowColor = '#ffffff';
+    ctx.shadowBlur = 14;
+    ctx.beginPath();
+    ctx.arc(gx, gy, CELL * 0.28, 0, Math.PI * 2);
+    ctx.fillStyle = '#e0e0ff';
+    ctx.fill();
+    ctx.restore();
+  }
+
   // monsters always visible once active
   if (moveCount >= 3) {
-    for (const m of [monster, monster2]) {
+    const monsterStyles = [
+      { color: '#ef4444', glow: '#ef4444' },
+      { color: '#f97316', glow: '#f97316' },
+    ];
+    for (const [i, m] of [monster, monster2].entries()) {
       const mx = OFFSET_X + m.c * CELL + CELL / 2;
       const my = m.r * CELL + CELL / 2;
+      const { color, glow } = monsterStyles[i];
       ctx.save();
-      ctx.shadowColor = '#ef4444';
+      ctx.shadowColor = glow;
       ctx.shadowBlur = 10;
       ctx.beginPath();
       ctx.arc(mx, my, CELL * 0.28, 0, Math.PI * 2);
-      ctx.fillStyle = '#ef4444';
+      ctx.fillStyle = color;
       ctx.fill();
       ctx.restore();
     }
