@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Maze</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0a0a0f;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    height: 100dvh;
+    font-family: system-ui, sans-serif;
+    overflow: hidden;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    flex-shrink: 0;
+  }
+  #dpad {
+    flex-shrink: 0;
+    display: grid;
+    grid-template-columns: repeat(3, 56px);
+    grid-template-rows: repeat(3, 56px);
+    gap: 6px;
+    padding: 12px 0 20px;
+  }
+  #dpad button {
+    background: #1e1e2e;
+    border: 1px solid #3a3a50;
+    border-radius: 12px;
+    color: #aaa;
+    font-size: 1.3rem;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+  #dpad button:active { background: #2e2e44; }
+  #dpad .empty { background: transparent; border: none; pointer-events: none; }
+  #message {
+    position: absolute;
+    top: 40%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    color: #fff;
+    font-size: 1.5rem;
+    font-weight: 700;
+    text-align: center;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.3s;
+    text-shadow: 0 0 20px rgba(0,0,0,0.8);
+  }
+  #message.show { opacity: 1; }
+  #restart {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%) translateY(32px);
+    background: #fff;
+    color: #0a0a0f;
+    border: none;
+    border-radius: 24px;
+    padding: 12px 32px;
+    font-size: 1rem;
+    font-weight: 600;
+    display: none;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="dpad">
+  <div class="empty"></div>
+  <button id="btn-up">↑</button>
+  <div class="empty"></div>
+  <button id="btn-left">←</button>
+  <div class="empty"></div>
+  <button id="btn-right">→</button>
+  <div class="empty"></div>
+  <button id="btn-down">↓</button>
+  <div class="empty"></div>
+</div>
+
+<div id="message"></div>
+<button id="restart">Play Again</button>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const msg = document.getElementById('message');
+const restartBtn = document.getElementById('restart');
+
+const COLS = 13;
+const ROWS = 19;
+const DPAD_H = 56 * 3 + 6 * 2 + 12 + 20; // grid height + gaps + padding
+
+let CELL, OFFSET_X;
+let maze, player, monster, monster2, won, dead;
+let moveCount = 0, monsterMoveCredit = 0;
+let touchStart = null;
+
+// BFS through maze walls to find shortest path from (sr,sc) to (tr,tc)
+function bfsPath(sr, sc, tr, tc) {
+  const queue = [[sr, sc]];
+  const prev = Array.from({ length: ROWS }, () => new Array(COLS).fill(null));
+  prev[sr][sc] = [sr, sc];
+  const dirs = [[-1,0,0],[0,1,1],[1,0,2],[0,-1,3]];
+  while (queue.length) {
+    const [r, c] = queue.shift();
+    if (r === tr && c === tc) {
+      // reconstruct path
+      const path = [];
+      let cur = [tr, tc];
+      while (cur[0] !== sr || cur[1] !== sc) {
+        path.unshift(cur);
+        cur = prev[cur[0]][cur[1]];
+      }
+      return path;
+    }
+    for (const [dr, dc, bit] of dirs) {
+      const nr = r + dr, nc = c + dc;
+      if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS) continue;
+      if (maze[r][c] & (1 << bit)) continue; // wall
+      if (prev[nr][nc]) continue;
+      prev[nr][nc] = [r, c];
+      queue.push([nr, nc]);
+    }
+  }
+  return [];
+}
+
+function resize() {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const availH = vh - DPAD_H;
+  CELL = Math.floor(Math.min(vw / COLS, availH / ROWS));
+  canvas.width = vw;
+  canvas.height = CELL * ROWS;
+  OFFSET_X = Math.floor((vw - CELL * COLS) / 2);
+}
+
+let exit = { r: ROWS - 1, c: COLS - 1 };
+
+// Maze cell: bits 0-3 = walls N E S W
+function generateMaze() {
+  const cells = Array.from({ length: ROWS }, () => new Array(COLS).fill(0b1111));
+  const seen = Array.from({ length: ROWS }, () => new Array(COLS).fill(false));
+
+  function neighbors(r, c) {
+    return [
+      [r-1, c, 0, 2],
+      [r, c+1, 1, 3],
+      [r+1, c, 2, 0],
+      [r, c-1, 3, 1],
+    ].filter(([nr, nc]) => nr >= 0 && nr < ROWS && nc >= 0 && nc < COLS && !seen[nr][nc]);
+  }
+
+  function carve(r, c) {
+    seen[r][c] = true;
+    const dirs = neighbors(r, c).sort(() => Math.random() - 0.5);
+    for (const [nr, nc, bit, nbit] of dirs) {
+      if (!seen[nr][nc]) {
+        cells[r][c] &= ~(1 << bit);
+        cells[nr][nc] &= ~(1 << nbit);
+        carve(nr, nc);
+      }
+    }
+  }
+
+  carve(0, 0);
+
+  // knock out ~25% of remaining interior walls to create open loops
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      if (Math.random() < 0.25) {
+        // try to remove a random wall
+        const wallDirs = [[0, 1, 3], [1, 0, 0]]; // E or S (avoid double-counting)
+        const [dr, dc, nbit] = wallDirs[Math.floor(Math.random() * 2)];
+        const nr = r + dr, nc = c + dc;
+        if (nr < ROWS && nc < COLS) {
+          const bit = dr === 0 ? 1 : 2;
+          cells[r][c] &= ~(1 << bit);
+          cells[nr][nc] &= ~(1 << nbit);
+        }
+      }
+    }
+  }
+
+  return cells;
+}
+
+function pickExit(cells) {
+  // Collect all border cells, score by BFS distance from (0,0)
+  const dist = Array.from({ length: ROWS }, () => new Array(COLS).fill(-1));
+  const queue = [[0, 0]];
+  dist[0][0] = 0;
+  const dirs = [[-1,0,0],[0,1,1],[1,0,2],[0,-1,3]];
+  while (queue.length) {
+    const [r, c] = queue.shift();
+    for (const [dr, dc, bit] of dirs) {
+      const nr = r + dr, nc = c + dc;
+      if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS) continue;
+      if (cells[r][c] & (1 << bit)) continue;
+      if (dist[nr][nc] !== -1) continue;
+      dist[nr][nc] = dist[r][c] + 1;
+      queue.push([nr, nc]);
+    }
+  }
+
+  // Border cells only, must be at least 3/4 of the max possible BFS distance
+  const maxDist = Math.max(...dist.flat().filter(d => d >= 0));
+  const minDist = Math.floor(maxDist * 0.75);
+  const candidates = [];
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const onBorder = r === 0 || r === ROWS-1 || c === 0 || c === COLS-1;
+      if (onBorder && dist[r][c] >= minDist) candidates.push([r, c]);
+    }
+  }
+  if (!candidates.length) return { r: ROWS-1, c: COLS-1 }; // fallback
+  const [er, ec] = candidates[Math.floor(Math.random() * candidates.length)];
+  return { r: er, c: ec };
+}
+
+function initGame() {
+  maze = generateMaze();
+  exit = pickExit(maze);
+  player = { r: 0, c: 0 };
+  monster = { r: 0, c: 0 };           // starts behind player
+  monster2 = { r: ROWS-1, c: COLS-1 }; // starts opposite corner
+  won = false;
+  dead = false;
+  moveCount = 0;
+  monsterMoveCredit = 0;
+  msg.classList.remove('show');
+  restartBtn.style.display = 'none';
+  draw();
+}
+
+function isVisible(r, c) {
+  return Math.abs(r - player.r) + Math.abs(c - player.c) <= 3;
+}
+
+function stepMonster() {
+  const path = bfsPath(monster.r, monster.c, player.r, player.c);
+  if (path.length > 0) monster = { r: path[0][0], c: path[0][1] };
+}
+
+function stepMonster2() {
+  const path = bfsPath(monster2.r, monster2.c, player.r, player.c);
+  if (path.length > 0) monster2 = { r: path[0][0], c: path[0][1] };
+}
+
+function caughtByAny() {
+  return (monster.r === player.r && monster.c === player.c) ||
+         (monster2.r === player.r && monster2.c === player.c);
+}
+
+function move(dr, dc) {
+  if (won || dead) return;
+  const { r, c } = player;
+  const nr = r + dr, nc = c + dc;
+  if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS) return;
+
+  const bitMap = [[-1,0,0],[0,1,1],[1,0,2],[0,-1,3]];
+  let blocked = false;
+  for (const [bdr, bdc, bit] of bitMap) {
+    if (bdr === dr && bdc === dc && maze[r][c] & (1 << bit)) { blocked = true; break; }
+  }
+  if (blocked) return;
+
+  player = { r: nr, c: nc };
+  moveCount++;
+
+  // monsters appear at move 3, chase 1:1 from move 7 onward (4-move head start)
+  if (moveCount >= 7) {
+    stepMonster();
+    stepMonster2();
+  }
+
+  if (caughtByAny()) {
+    dead = true;
+    msg.textContent = 'Caught!';
+    msg.classList.add('show');
+    restartBtn.style.display = 'block';
+    draw();
+    return;
+  }
+
+  if (nr === exit.r && nc === exit.c) {
+    won = true;
+    msg.textContent = 'You escaped!';
+    msg.classList.add('show');
+    restartBtn.style.display = 'block';
+  }
+
+  draw();
+}
+
+function drawExitArrow(x, y, er, ec) {
+  // Direction arrow points outward based on which border the exit is on
+  let angle = Math.PI / 2; // default: down
+  if (er === 0) angle = -Math.PI / 2;       // top border → up
+  else if (er === ROWS - 1) angle = Math.PI / 2; // bottom → down
+  else if (ec === 0) angle = Math.PI;        // left border → left
+  else if (ec === COLS - 1) angle = 0;       // right border → right
+
+  const cx = x + CELL / 2;
+  const cy = y + CELL / 2;
+  const len = CELL * 0.38;
+  const stemW = CELL * 0.1;
+  const headW = CELL * 0.22;
+  const headLen = CELL * 0.2;
+
+  ctx.save();
+  ctx.fillStyle = '#4ade80';
+  ctx.shadowColor = '#4ade80';
+  ctx.shadowBlur = 10;
+  ctx.translate(cx, cy);
+  ctx.rotate(angle);
+
+  // stem
+  ctx.fillRect(-stemW / 2, -len, stemW, len - headLen + stemW);
+  // arrowhead
+  ctx.beginPath();
+  ctx.moveTo(0, len * 0.55);
+  ctx.lineTo(-headW / 2, len * 0.55 - headLen);
+  ctx.lineTo(headW / 2, len * 0.55 - headLen);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  const WALL = Math.max(2, Math.floor(CELL * 0.06));
+
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const x = OFFSET_X + c * CELL;
+      const y = r * CELL;
+
+      if (!isVisible(r, c)) {
+        ctx.fillStyle = '#0a0a0f';
+        ctx.fillRect(x, y, CELL, CELL);
+        continue;
+      }
+
+      const isExit = r === exit.r && c === exit.c;
+      ctx.fillStyle = isExit ? '#0f1f0f' : '#1a1a24';
+      ctx.fillRect(x, y, CELL, CELL);
+
+      if (isExit) drawExitArrow(x, y, r, c);
+
+      // walls
+      ctx.strokeStyle = '#3a3a50';
+      ctx.lineWidth = WALL;
+      ctx.lineCap = 'square';
+      const cell = maze[r][c];
+
+      ctx.beginPath();
+      if (cell & 0b0001) { ctx.moveTo(x, y); ctx.lineTo(x + CELL, y); }
+      if (cell & 0b0010) { ctx.moveTo(x + CELL, y); ctx.lineTo(x + CELL, y + CELL); }
+      if (cell & 0b0100) { ctx.moveTo(x, y + CELL); ctx.lineTo(x + CELL, y + CELL); }
+      if (cell & 0b1000) { ctx.moveTo(x, y); ctx.lineTo(x, y + CELL); }
+      ctx.stroke();
+    }
+  }
+
+  // monsters always visible once active
+  if (moveCount >= 3) {
+    for (const m of [monster, monster2]) {
+      const mx = OFFSET_X + m.c * CELL + CELL / 2;
+      const my = m.r * CELL + CELL / 2;
+      ctx.save();
+      ctx.shadowColor = '#ef4444';
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.arc(mx, my, CELL * 0.28, 0, Math.PI * 2);
+      ctx.fillStyle = '#ef4444';
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // player
+  const px = OFFSET_X + player.c * CELL + CELL / 2;
+  const py = player.r * CELL + CELL / 2;
+  const rad = CELL * 0.28;
+  ctx.beginPath();
+  ctx.arc(px, py, rad, 0, Math.PI * 2);
+  ctx.fillStyle = '#f8c84b';
+  ctx.fill();
+}
+
+// keyboard
+window.addEventListener('keydown', e => {
+  if (e.key === 'ArrowUp') move(-1, 0);
+  if (e.key === 'ArrowDown') move(1, 0);
+  if (e.key === 'ArrowLeft') move(0, -1);
+  if (e.key === 'ArrowRight') move(0, 1);
+});
+
+// d-pad
+document.getElementById('btn-up').addEventListener('pointerdown', e => { e.preventDefault(); move(-1, 0); });
+document.getElementById('btn-down').addEventListener('pointerdown', e => { e.preventDefault(); move(1, 0); });
+document.getElementById('btn-left').addEventListener('pointerdown', e => { e.preventDefault(); move(0, -1); });
+document.getElementById('btn-right').addEventListener('pointerdown', e => { e.preventDefault(); move(0, 1); });
+
+// swipe
+canvas.addEventListener('touchstart', e => {
+  touchStart = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+}, { passive: true });
+
+canvas.addEventListener('touchend', e => {
+  if (!touchStart) return;
+  const dx = e.changedTouches[0].clientX - touchStart.x;
+  const dy = e.changedTouches[0].clientY - touchStart.y;
+  touchStart = null;
+  if (Math.abs(dx) < 12 && Math.abs(dy) < 12) return;
+  if (Math.abs(dx) > Math.abs(dy)) move(0, dx > 0 ? 1 : -1);
+  else move(dy > 0 ? 1 : -1, 0);
+}, { passive: true });
+
+restartBtn.addEventListener('click', initGame);
+window.addEventListener('resize', () => { resize(); draw(); });
+
+resize();
+initGame();
+</script>
+</body>
+</html>
